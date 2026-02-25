@@ -10,7 +10,8 @@ from flask import Flask, render_template, request
 from PIL import Image
 import torch
 import torch.nn as nn
-from torchvision import models, transforms
+from torchvision import models
+from torchvision.transforms import v2
 from torchvision.models import EfficientNet_B0_Weights
 
 try:
@@ -107,11 +108,12 @@ def preprocess_image(image: Image.Image, image_size: tuple[int, int]) -> torch.T
     mean = weights.meta.get("mean", [0.485, 0.456, 0.406])
     std = weights.meta.get("std", [0.229, 0.224, 0.225])
 
-    transform = transforms.Compose(
+    transform = v2.Compose(
         [
-            transforms.Resize(image_size),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=mean, std=std),
+            v2.Resize(image_size, antialias=True),
+            v2.ToImage(),
+            v2.ToDtype(torch.float32, scale=True),
+            v2.Normalize(mean=mean, std=std),
         ]
     )
 
@@ -119,17 +121,59 @@ def preprocess_image(image: Image.Image, image_size: tuple[int, int]) -> torch.T
     return transform(image).unsqueeze(0)
 
 
+def get_tta_predictions(model: nn.Module, image_tensor: torch.Tensor, device, num_tta: int = 5) -> torch.Tensor:
+    """Test-time augmentation for more robust predictions"""
+    predictions = []
+    
+    with torch.no_grad():
+        # Original prediction
+        output = model(image_tensor.to(device))
+        predictions.append(torch.softmax(output, dim=1))
+        
+        # TTA with augmentations (on CPU then move to device)
+        for _ in range(num_tta - 1):
+            # Random horizontal flip
+            if torch.rand(1).item() > 0.5:
+                tta_image = torch.flip(image_tensor, dims=[-1])
+            else:
+                tta_image = image_tensor
+            
+            # Random small rotation (±5 degrees equivalent via crops)
+            if torch.rand(1).item() > 0.5:
+                h, w = tta_image.shape[-2:]
+                crop_size = int(min(h, w) * 0.95)
+                top = torch.randint(0, h - crop_size + 1, (1,)).item()
+                left = torch.randint(0, w - crop_size + 1, (1,)).item()
+                tta_image = v2.functional.crop(tta_image, top, left, crop_size, crop_size)
+                tta_image = v2.functional.resize(tta_image, (h, w), antialias=True)
+            
+            output = model(tta_image.to(device))
+            predictions.append(torch.softmax(output, dim=1))
+    
+    # Average predictions
+    avg_prediction = torch.mean(torch.stack(predictions), dim=0)
+    return avg_prediction
+
+
 class EfficientNetFlowers(nn.Module):
     def __init__(self, backbone: nn.Module, num_classes: int):
         super().__init__()
         self.features = backbone.features
         self.avgpool = backbone.avgpool
+        
+        # Improved classifier with better regularization
         self.classifier = nn.Sequential(
             nn.BatchNorm1d(1280),
-            nn.Linear(1280, 512),
+            nn.Dropout(0.3),
+            nn.Linear(1280, 768),
+            nn.BatchNorm1d(768),
             nn.ReLU(inplace=True),
             nn.Dropout(0.4),
-            nn.Linear(512, num_classes),
+            nn.Linear(768, 256),
+            nn.BatchNorm1d(256),
+            nn.ReLU(inplace=True),
+            nn.Dropout(0.3),
+            nn.Linear(256, num_classes),
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -248,11 +292,11 @@ def predict():
         idx_to_cat_name = load_label_mapping()
         input_size = model_input_size()
 
-        input_tensor = preprocess_image(image, input_size).to(device)
+        input_tensor = preprocess_image(image, input_size)
 
+        # Use test-time augmentation for better predictions
         with torch.no_grad():
-            logits = model(input_tensor)
-            probs = torch.softmax(logits, dim=1)[0].cpu().numpy()
+            probs = get_tta_predictions(model, input_tensor, device, num_tta=5)[0].cpu().numpy()
 
         top_k = 5
         top_indices = np.argsort(probs)[-top_k:][::-1]
